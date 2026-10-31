@@ -205,10 +205,14 @@ public:
     }
 
     // Save to a snapshot file
-    void onSaveLocked(Stream* stream) {
+    void onSaveLocked(Stream* stream, const T* prefix = nullptr, size_t offset = 0) {
         stream->putByte(mClosed);
         if (!mClosed) {
-            stream->putBe32(mCount);
+            bool hasPrefix = prefix && offset < prefix->size();
+            stream->putBe32(mCount + (hasPrefix ? 1 : 0));
+            if (hasPrefix) {
+                saveBuffer(stream, prefix->data() + offset, prefix->size() - offset);
+            }
             for (int i = 0; i < mCount; i++) {
                 saveBuffer(stream, mBuffers[(i + mPos) % mBuffers.size()]);
             }

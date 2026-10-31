@@ -18,6 +18,8 @@
 #include "frame_buffer.h"
 
 #include <memory>
+#include <atomic>
+#include <future>
 #include <thread>
 
 #include "gfxstream/common/testing/graphics_test_environment.h"
@@ -1038,6 +1040,134 @@ TEST_F(RenderThreadDeadlockTest, ReproDeadlockOnTeardown) {
     }
 
     fb->removeGraphicsProcessResources(contextId);
+}
+
+TEST_F(RenderThreadDeadlockTest, SharedInputStopCancelsMissingSequenceBeforeDestruction) {
+    auto fb = FrameBuffer::getFB();
+    ASSERT_NE(nullptr, fb);
+    if (!fb->hasEmulationVk()) GTEST_SKIP();
+
+    for (bool fromHost : {false, true}) {
+        const uint32_t contextId = fromHost ? 12347 : 12346;
+        fb->createGraphicsProcessResources(contextId);
+        auto channel = std::make_unique<RenderChannelImpl>(nullptr, contextId);
+        const uint32_t command[] = {0, 200000000, 12, 2};
+        size_t offset = 0;
+        channel->setGuestMemorySource([&](void* destination, size_t size) {
+            const size_t count = std::min(size, sizeof(command) - offset);
+            std::memcpy(destination, reinterpret_cast<const char*>(command) + offset, count);
+            offset += count;
+            return count;
+        });
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        ASSERT_FALSE(channel->renderThread()->isFinished());
+        if (fromHost) channel->stopFromHost();
+        else channel->stop();
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+        while (!channel->renderThread()->isFinished() &&
+               std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        EXPECT_TRUE(channel->renderThread()->isFinished()) << "fromHost=" << fromHost;
+        channel.reset();
+        fb->removeGraphicsProcessResources(contextId);
+    }
+}
+
+TEST_F(RenderThreadDeadlockTest, NotificationsDoNotWaitForInputCopy) {
+    std::promise<void> entered, release, notified;
+    auto enteredFuture = entered.get_future();
+    auto released = release.get_future().share();
+    auto notifiedFuture = notified.get_future();
+    std::atomic<bool> first{true};
+    auto channel = std::make_unique<RenderChannelImpl>();
+    channel->setGuestMemorySource([&](void*, size_t) -> size_t {
+        if (first.exchange(false)) {
+            entered.set_value();
+            released.wait();
+        }
+        return 0;
+    });
+    EXPECT_EQ(std::future_status::ready, enteredFuture.wait_for(std::chrono::seconds(3)));
+    std::thread notifier([&] { channel->notifyGuestWrite(); notified.set_value(); });
+    EXPECT_EQ(std::future_status::ready, notifiedFuture.wait_for(std::chrono::seconds(1)));
+    release.set_value();
+    notifier.join();
+    channel->stop();
+}
+
+TEST_F(RenderThreadDeadlockTest, CreditsDrainRepliesOnConsumerInBoundedBatches) {
+    auto channel = std::make_unique<RenderChannelImpl>();
+    std::atomic<bool> ready{false};
+    std::promise<void> drained;
+    auto complete = drained.get_future();
+    constexpr size_t bytes = 4 * 1024 * 1024;
+    size_t received = 0;
+    const auto caller = std::this_thread::get_id();
+    channel->setReceiveSink([&](const void* source, size_t size) -> size_t {
+        if (!ready.load()) return 0;
+        EXPECT_NE(caller, std::this_thread::get_id());
+        EXPECT_LE(size, 64U * 1024);
+        const auto* p = static_cast<const unsigned char*>(source);
+        for (size_t i = 0; i < size; ++i) EXPECT_EQ(0x5a, p[i]);
+        received += size;
+        if (received == bytes) drained.set_value();
+        return size;
+    });
+    RenderChannel::Buffer reply;
+    reply.resize(bytes);
+    std::memset(reply.data(), 0x5a, bytes);
+    ASSERT_TRUE(channel->writeToGuest(std::move(reply)));
+    ready.store(true);
+    channel->notifyGuestWrite();
+    EXPECT_EQ(std::future_status::ready, complete.wait_for(std::chrono::seconds(3)));
+    channel->stop();
+}
+
+TEST_F(RenderThreadDeadlockTest, CreditsUnblockFullReplyQueue) {
+    auto channel = std::make_unique<RenderChannelImpl>();
+    std::atomic<bool> ready{false};
+    channel->setReceiveSink([&](const void*, size_t size) { return ready.load() ? size : 0; });
+    std::promise<void> started, done;
+    auto startedFuture = started.get_future();
+    auto doneFuture = done.get_future();
+    std::thread producer([&] {
+        for (unsigned i = 0; i < 40; ++i) {
+            if (i == 18) started.set_value();
+            RenderChannel::Buffer reply;
+            reply.resize(4096);
+            if (!channel->writeToGuest(std::move(reply))) break;
+        }
+        done.set_value();
+    });
+    // Filling the queue blocks the producer before it reaches buffer 18.
+    EXPECT_EQ(std::future_status::timeout, startedFuture.wait_for(std::chrono::milliseconds(50)));
+    ready.store(true);
+    channel->notifyGuestWrite();
+    const auto status = doneFuture.wait_for(std::chrono::seconds(3));
+    EXPECT_EQ(std::future_status::ready, status);
+    channel->stop();
+    producer.join();
+}
+
+TEST_F(RenderThreadDeadlockTest, SharedInputCopiesIntoConsumerStorage) {
+    std::promise<std::thread::id> consumed;
+    auto ready = consumed.get_future();
+    std::atomic<bool> first{true};
+    auto channel = std::make_unique<RenderChannelImpl>();
+    channel->setGuestMemorySource([&](void* destination, size_t size) -> size_t {
+        if (!first.exchange(false)) return 0;
+        EXPECT_GE(size, 4U);
+        std::memset(destination, 0, 4);
+        consumed.set_value(std::this_thread::get_id());
+        return 4;
+    });
+    const auto status = ready.wait_for(std::chrono::seconds(3));
+    EXPECT_EQ(std::future_status::ready, status);
+    if (status == std::future_status::ready) EXPECT_NE(std::this_thread::get_id(), ready.get());
+    channel->setGuestMemorySource({});
+    channel->stop();
+    channel.reset();
 }
 
 }  // namespace

@@ -15,6 +15,8 @@
 
 #include "gfxstream/host/buffer_queue.h"
 #include "render-utils/RenderChannel.h"
+#include <condition_variable>
+#include <mutex>
 #include "renderer_impl.h"
 
 namespace gfxstream {
@@ -63,6 +65,11 @@ class RenderChannelImpl final : public RenderChannel {
     // Blocking call that waits until a buffer is ready to be read from host to guest.
     virtual void waitUntilReadable() override final;
 
+    void setReceiveSink(ReceiveSink sink) override;
+    void* guestWriteEvent() const override;
+    void setGuestMemorySource(GuestMemorySource source) override;
+    void notifyGuestWrite() override;
+
     // Close the channel from the guest.
     virtual void stop() override final;
 
@@ -82,7 +89,8 @@ class RenderChannelImpl final : public RenderChannel {
     // failure, return IoResult::Error to indicate the channel was closed,
     // or IoResult::TryAgain to indicate it was empty (this can happen only
     // if |blocking| is false).
-    IoResult readFromGuest(Buffer* buffer, bool blocking);
+    IoResult readFromGuest(Buffer* buffer, bool blocking,
+                           void* destination = nullptr, size_t* size = nullptr);
 
     // Close the channel from the host.
     void stopFromHost();
@@ -106,6 +114,9 @@ class RenderChannelImpl final : public RenderChannel {
   private:
     void updateStateLocked();
     void notifyStateChangeLocked();
+    bool drainReceiveSinkLocked();
+    void waitForGuestWrite(gfxstream::base::AutoLock& lock);
+    void resetGuestEvent();
 
     EventCallback mEventCallback = [](State state) {};
     std::unique_ptr<RenderThread> mRenderThread;
@@ -117,6 +128,17 @@ class RenderChannelImpl final : public RenderChannel {
     State mWantedEvents = State::Empty;
     BufferQueue<RenderChannel::Buffer> mFromGuest;
     BufferQueue<RenderChannel::Buffer> mToGuest;
+    ReceiveSink mReceiveSink;
+    GuestMemorySource mGuestMemorySource;
+#ifndef _WIN32
+    std::mutex mGuestEventLock;
+    std::condition_variable mGuestEventCondition;
+    bool mGuestEventSignaled = false;
+#endif
+    void* mGuestWriteEvent = nullptr;
+    Buffer mReceivePending;
+    size_t mReceiveOffset = 0;
+    bool mSnapshotPaused = false;
 };
 
 }  // namespace host

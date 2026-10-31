@@ -258,6 +258,7 @@ endfunction()
         tests/DefaultFramebufferBlit_unittest.cpp
         tests/TextureDraw_unittest.cpp
         tests/StalePtrRegistry_unittest.cpp
+        tests/BufferQueueSnapshot_unittest.cpp
         )
     target_link_libraries(
         OpenglRender_unittests

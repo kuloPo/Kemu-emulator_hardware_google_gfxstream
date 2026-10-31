@@ -110,6 +110,19 @@ class RenderChannel {
     // Blocking call that waits until data is available to read from the channel.
     virtual void waitUntilReadable() = 0;
 
+    // A sink consumes a prefix and never blocks for guest progress. It is
+    // invoked under the channel lock; it must not call back into this channel.
+    using ReceiveSink = std::function<size_t(const void*, size_t)>;
+    virtual void setReceiveSink(ReceiveSink sink) = 0;
+    // Native event used for TX kicks and RX credits.
+    virtual void* guestWriteEvent() const = 0;
+
+    // Copy shared guest bytes directly into decoder storage. Runs under the
+    // channel lock; SIZE_MAX reports a closed or invalid shared stream.
+    using GuestMemorySource = std::function<size_t(void*, size_t)>;
+    virtual void setGuestMemorySource(GuestMemorySource source) = 0;
+    virtual void notifyGuestWrite() = 0;
+
     // Abort all pending operations. Any following operation is a noop.
     // Once a channel is stopped, it cannot be re-started.
     virtual void stop() = 0;

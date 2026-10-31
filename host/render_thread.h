@@ -52,6 +52,7 @@ class RenderThread : public gfxstream::base::Thread {
 
     // Returns true iff the thread has finished.
     bool isFinished() const { return mFinished.load(std::memory_order_relaxed); }
+    void requestStop() { mDecodersShouldStop.store(true, std::memory_order_relaxed); }
     void waitForFinished();
 
     void pausePreSnapshot();

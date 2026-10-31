@@ -65,9 +65,11 @@ const unsigned char* ChannelStream::readRaw(void* buf, size_t* inout_len) {
             continue;
         }
         bool blocking = (count == 0);
-        auto result = mChannel->readFromGuest(&mReadBuffer, blocking);
+        size_t direct = wanted - count;
+        auto result = mChannel->readFromGuest(&mReadBuffer, blocking, dst + count, &direct);
         if (result == IoResult::Ok) {
-            mReadBufferLeft = mReadBuffer.size();
+            if (direct) count += direct;
+            else mReadBufferLeft = mReadBuffer.size();
             continue;
         }
         if (count > 0) {  // There is some data to return.

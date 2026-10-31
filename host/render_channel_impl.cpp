@@ -15,8 +15,13 @@
 
 #include <algorithm>
 #include <assert.h>
+#include <cstdlib>
 #include <string.h>
 #include <utility>
+
+#ifdef _WIN32
+#include <windows.h>
+#endif
 
 #include "gfxstream/host/graphics_driver_lock.h"
 #include "render_thread.h"
@@ -68,6 +73,10 @@ static constexpr size_t kHostToGuestQueueCapacity = 16U;
 RenderChannelImpl::RenderChannelImpl(Stream* loadStream, uint32_t contextId)
     : mFromGuest(kGuestToHostQueueCapacity, mLock),
       mToGuest(kHostToGuestQueueCapacity, mLock) {
+#ifdef _WIN32
+    mGuestWriteEvent = CreateEvent(nullptr, TRUE, FALSE, nullptr);
+    if (!mGuestWriteEvent) std::abort();
+#endif
     if (loadStream) {
         mFromGuest.onLoadLocked(loadStream);
         mToGuest.onLoadLocked(loadStream);
@@ -106,6 +115,7 @@ RenderChannelImpl::IoResult
 RenderChannelImpl::tryWrite(Buffer&& buffer) {
     AutoLock lock(mLock);
     auto result = mFromGuest.tryPushLocked(std::move(buffer));
+    if (result == BufferQueueResult::Ok) notifyGuestWrite();
     updateStateLocked();
     return ToIoResult(result);
 }
@@ -136,29 +146,149 @@ void RenderChannelImpl::waitUntilReadable() {
     mToGuest.waitUntilPopableLocked();
 }
 
+void RenderChannelImpl::setReceiveSink(ReceiveSink sink) {
+    AutoLock lock(mLock);
+    mReceiveSink = std::move(sink);
+    notifyGuestWrite();
+}
+
+void* RenderChannelImpl::guestWriteEvent() const {
+    return mGuestWriteEvent;
+}
+
+void RenderChannelImpl::setGuestMemorySource(GuestMemorySource source) {
+    AutoLock lock(mLock);
+    mGuestMemorySource = std::move(source);
+    notifyGuestWrite();
+}
+
+void RenderChannelImpl::notifyGuestWrite() {
+#ifdef _WIN32
+    SetEvent(mGuestWriteEvent);
+#else
+    std::lock_guard<std::mutex> lock(mGuestEventLock);
+    mGuestEventSignaled = true;
+    mGuestEventCondition.notify_all();
+#endif
+}
+
+void RenderChannelImpl::resetGuestEvent() {
+#ifdef _WIN32
+    ResetEvent(mGuestWriteEvent);
+#else
+    std::lock_guard<std::mutex> lock(mGuestEventLock);
+    mGuestEventSignaled = false;
+#endif
+}
+
+void RenderChannelImpl::waitForGuestWrite(AutoLock& lock) {
+    lock.unlock();
+#ifdef _WIN32
+    WaitForSingleObject(mGuestWriteEvent, INFINITE);
+#else
+    {
+        std::unique_lock<std::mutex> eventLock(mGuestEventLock);
+        mGuestEventCondition.wait(eventLock, [this] { return mGuestEventSignaled; });
+    }
+#endif
+    lock.lock();
+}
+
+bool RenderChannelImpl::drainReceiveSinkLocked() {
+    if (!mReceiveSink || mSnapshotPaused) return false;
+    if (mReceiveOffset == mReceivePending.size()) {
+        mReceivePending.clear();
+        mReceiveOffset = 0;
+        const bool full = !mToGuest.canPushLocked();
+        if (mToGuest.tryPopLocked(&mReceivePending) != BufferQueueResult::Ok) return false;
+        if (full) notifyGuestWrite();
+    }
+    const size_t remaining = std::min<size_t>(64 * 1024, mReceivePending.size() - mReceiveOffset);
+    const size_t consumed = mReceiveSink(mReceivePending.data() + mReceiveOffset, remaining);
+    assert(consumed <= remaining);
+    mReceiveOffset += consumed;
+    return consumed != 0;
+}
+
 void RenderChannelImpl::stop() {
     AutoLock lock(mLock);
+    // A closed producer can no longer supply a missing decoder sequence.
+    mRenderThread->requestStop();
     mFromGuest.closeLocked();
     mToGuest.closeLocked();
     mEventCallback = [](State state) {};
+    mReceiveSink = {};
+    mGuestMemorySource = {};
+    notifyGuestWrite();
 }
 
 bool RenderChannelImpl::writeToGuest(Buffer&& buffer) {
     AutoLock lock(mLock);
-    auto result = mToGuest.pushLocked(std::move(buffer));
+    BufferQueueResult result;
+    bool armed = false;
+    for (;;) {
+        result = mToGuest.tryPushLocked(std::move(buffer));
+        if (result != BufferQueueResult::TryAgain) break;
+        if (mReceiveSink) {
+            if (!drainReceiveSinkLocked() && !mToGuest.canPushLocked()) {
+                if (!armed) {
+                    resetGuestEvent();
+                    armed = true;
+                    continue;
+                }
+                waitForGuestWrite(lock);
+                armed = false;
+            } else { lock.unlock(); lock.lock(); }
+        } else {
+            mToGuest.waitUntilPushableLocked();
+        }
+    }
+    while (drainReceiveSinkLocked()) {
+        lock.unlock();
+        lock.lock();
+    }
     updateStateLocked();
     notifyStateChangeLocked();
     return result == BufferQueueResult::Ok;
 }
 
 RenderChannelImpl::IoResult
-RenderChannelImpl::readFromGuest(Buffer* buffer, bool blocking) {
+RenderChannelImpl::readFromGuest(Buffer* buffer, bool blocking,
+                                 void* destination, size_t* size) {
     AutoLock lock(mLock);
+    const size_t capacity = size ? *size : 0;
+    if (size) *size = 0;
     BufferQueueResult result;
-    if (blocking) {
-        result = mFromGuest.popLocked(buffer);
-    } else {
+    bool armed = false;
+    for (;;) {
+        if (drainReceiveSinkLocked()) {
+            lock.unlock();
+            lock.lock();
+            continue;
+        }
         result = mFromGuest.tryPopLocked(buffer);
+        if (result != BufferQueueResult::TryAgain) break;
+        if (!mSnapshotPaused && mGuestMemorySource && destination && capacity) {
+            const size_t copied = mGuestMemorySource(destination, std::min<size_t>(capacity, 64 * 1024));
+            if (copied == SIZE_MAX || copied > capacity) {
+                result = BufferQueueResult::Error;
+                break;
+            }
+            if (copied) {
+                *size = copied;
+                result = BufferQueueResult::Ok;
+                break;
+            }
+        }
+        if (!blocking) break;
+        if (!armed) {
+            // Recheck predicates after resetting, before sleeping on the event.
+            resetGuestEvent();
+            armed = true;
+            continue;
+        }
+        waitForGuestWrite(lock);
+        armed = false;
     }
     updateStateLocked();
     notifyStateChangeLocked();
@@ -167,11 +297,13 @@ RenderChannelImpl::readFromGuest(Buffer* buffer, bool blocking) {
 
 void RenderChannelImpl::stopFromHost() {
     AutoLock lock(mLock);
+    mRenderThread->requestStop();
     mFromGuest.closeLocked();
     mToGuest.closeLocked();
     mState |= State::Stopped;
     notifyStateChangeLocked();
     mEventCallback = [](State state) {};
+    notifyGuestWrite();
 }
 
 bool RenderChannelImpl::isStopped() const {
@@ -185,14 +317,18 @@ RenderThread* RenderChannelImpl::renderThread() const {
 
 void RenderChannelImpl::pausePreSnapshot() {
     AutoLock lock(mLock);
+    mSnapshotPaused = true;
     mFromGuest.setSnapshotModeLocked(true);
     mToGuest.setSnapshotModeLocked(true);
+    notifyGuestWrite();
 }
 
 void RenderChannelImpl::resume() {
     AutoLock lock(mLock);
+    mSnapshotPaused = false;
     mFromGuest.setSnapshotModeLocked(false);
     mToGuest.setSnapshotModeLocked(false);
+    notifyGuestWrite();
 }
 
 RenderChannelImpl::~RenderChannelImpl() {
@@ -203,6 +339,9 @@ RenderChannelImpl::~RenderChannelImpl() {
         mRenderThread->sendExitSignal();
         mRenderThread->wait();
     }
+#ifdef _WIN32
+    CloseHandle(mGuestWriteEvent);
+#endif
 }
 
 void RenderChannelImpl::updateStateLocked() {
@@ -232,7 +371,7 @@ void RenderChannelImpl::notifyStateChangeLocked() {
 void RenderChannelImpl::onSave(gfxstream::Stream* stream) {
     AutoLock lock(mLock);
     mFromGuest.onSaveLocked(stream);
-    mToGuest.onSaveLocked(stream);
+    mToGuest.onSaveLocked(stream, &mReceivePending, mReceiveOffset);
     stream->putBe32(static_cast<uint32_t>(mState));
     stream->putBe32(static_cast<uint32_t>(mWantedEvents));
     lock.unlock();
