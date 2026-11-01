@@ -26,6 +26,7 @@
 #include <vulkan/vulkan_beta.h> // for MoltenVK portability extensions
 #endif
 
+#include <spirv/unified1/spirv.h>
 #include <vulkan/vk_enum_string_helper.h>
 #include <vulkan/vulkan_core.h>
 
@@ -131,6 +132,59 @@ static VkResult validateVulkan11Features(const GetFeatures& getFeatures, VkPhysi
     CHECK_VULKAN11_FEATURE(shaderDrawParameters);
 #undef CHECK_VULKAN11_FEATURE
     return VK_SUCCESS;
+}
+
+static std::vector<uint32_t> rewriteInfinityNikkiShader(const VkShaderModuleCreateInfo& createInfo) {
+    constexpr size_t kHeaderWords = 5;
+    constexpr uint32_t kMaxIdBound = 0x3fffff;
+
+    if (!createInfo.pCode || createInfo.codeSize % sizeof(uint32_t) != 0 ||
+        createInfo.codeSize < kHeaderWords * sizeof(uint32_t) ||
+        createInfo.pCode[0] != SpvMagicNumber) {
+        return {};
+    }
+
+    const auto* code = createInfo.pCode;
+    const size_t wordCount = createInfo.codeSize / sizeof(uint32_t);
+    uint32_t nextId = code[3];
+    std::vector<uint32_t> rewritten;
+    size_t copyStart = 0;
+    for (size_t offset = kHeaderWords; offset < wordCount;) {
+        const uint32_t instructionWords = code[offset] >> SpvWordCountShift;
+        const uint32_t opcode = code[offset] & SpvOpCodeMask;
+        if (!instructionWords || instructionWords > wordCount - offset) {
+            return {};
+        }
+
+        // OpDecorate also covers decorations applied through decoration groups.
+        const bool relaxed =
+            (opcode == SpvOpDecorate && instructionWords == 3 &&
+             code[offset + 2] == SpvDecorationRelaxedPrecision) ||
+            (opcode == SpvOpMemberDecorate && instructionWords == 4 &&
+             code[offset + 3] == SpvDecorationRelaxedPrecision);
+        const bool kill = opcode == SpvOpKill;
+        if (kill && (instructionWords != 1 || !nextId || nextId >= kMaxIdBound)) {
+            return {};
+        }
+        if (relaxed || kill) {
+            if (rewritten.empty()) rewritten.reserve(wordCount);
+            rewritten.insert(rewritten.end(), code + copyStart, code + offset);
+            if (kill) {
+                // Keep discard out of merge blocks without changing its behavior.
+                rewritten.insert(rewritten.end(),
+                                 {(2u << SpvWordCountShift) | SpvOpBranch, nextId,
+                                  (2u << SpvWordCountShift) | SpvOpLabel, nextId, code[offset]});
+                ++nextId;
+            }
+            copyStart = offset + instructionWords;
+        }
+        offset += instructionWords;
+    }
+    if (copyStart) {
+        rewritten.insert(rewritten.end(), code + copyStart, code + wordCount);
+        rewritten[3] = nextId;
+    }
+    return rewritten;
 }
 
 static VkImageAspectFlags clearableAspects(VkImageLayout layout) {
@@ -5308,6 +5362,23 @@ class VkDecoderGlobalState::Impl {
                                      const VkAllocationCallbacks*, VkShaderModule* pShaderModule) {
         auto device = unbox_VkDevice(boxed_device);
         auto deviceDispatch = dispatch_VkDevice(boxed_device);
+
+        // Avoid driver compiler crashes on relaxed-precision selects and discard in Infinity Nikki.
+        const auto* globalState = m_vkEmulation->getGlobalState();
+        const std::string_view guestProcessName =
+            globalState ? globalState->getCurrentGuestProcessName() : std::string_view{};
+        std::vector<uint32_t> rewrittenCode;
+        VkShaderModuleCreateInfo rewrittenInfo;
+        const auto guestPackageName = guestProcessName.substr(0, guestProcessName.find(':'));
+        if (guestPackageName == "com.papegames.infinitynikki") {
+            rewrittenCode = rewriteInfinityNikkiShader(*pCreateInfo);
+            if (!rewrittenCode.empty()) {
+                rewrittenInfo = *pCreateInfo;
+                rewrittenInfo.pCode = rewrittenCode.data();
+                rewrittenInfo.codeSize = rewrittenCode.size() * sizeof(uint32_t);
+                pCreateInfo = &rewrittenInfo;
+            }
+        }
 
         VkResult result =
             deviceDispatch->vkCreateShaderModule(device, pCreateInfo, nullptr, pShaderModule);

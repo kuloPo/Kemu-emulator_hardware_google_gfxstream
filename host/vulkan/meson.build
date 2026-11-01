@@ -70,6 +70,7 @@ lib_vulkan_server = static_library(
   'lib_vulkan_server',
   files_lib_vulkan_server,
   cpp_args: vulkan_server_cpp_args + gfxstream_host_args,
+  dependencies: dependency('SPIRV-Headers'),
   include_directories: [
     inc_cereal_common,
     inc_cereal,

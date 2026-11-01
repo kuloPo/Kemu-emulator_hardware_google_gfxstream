@@ -30,6 +30,9 @@ cc_library_static {
     export_header_lib_headers: [
         "libgfxstream_thirdparty_renderdoc_headers",
     ],
+    include_dirs: [
+        "external/deqp-deps/SPIRV-Headers/include",
+    ],
     whole_static_libs: [
         "libgfxstream_host_common",
         "libgfxstream_host_tracing",

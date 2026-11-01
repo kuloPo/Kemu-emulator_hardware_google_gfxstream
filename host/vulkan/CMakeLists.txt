@@ -15,6 +15,8 @@
 add_subdirectory(cereal)
 add_subdirectory(emulated_textures)
 
+include(${GFXSTREAM_REPO_ROOT}/third_party/spirv_headers/spirv_headers.cmake)
+
 if(CONFIG_AEMU)
     add_compile_definitions(GFXSTREAM_BUILD_WITH_SNAPSHOT_SUPPORT)
     add_compile_definitions(CONFIG_AEMU)
@@ -57,6 +59,7 @@ set_source_files_properties(vk_sub_decoder.cpp PROPERTIES COMPILE_FLAGS -Wno-unu
 set_source_files_properties(vk_decoder_snapshot.cpp PROPERTIES COMPILE_FLAGS -Wno-unused-variable)
 
 target_link_libraries(gfxstream-vulkan-server PUBLIC
+        SPIRV-Headers::SPIRV-Headers
         gfxstream_host_decoder_common
         emulated_textures
         gfxstream_common_base
