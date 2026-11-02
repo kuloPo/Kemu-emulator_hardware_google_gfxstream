@@ -19,6 +19,7 @@
 
 #include <memory>
 #include <atomic>
+#include <cstddef>
 #include <future>
 #include <thread>
 
@@ -237,6 +238,71 @@ TEST_P(VulkanFrameRecordingTest, CapturesRepostsAndRestartsWithoutGl) {
 INSTANTIATE_TEST_SUITE_P(
     NativeFormats, VulkanFrameRecordingTest,
     ::testing::Values(GfxstreamFormat::R8G8B8A8_UNORM, GfxstreamFormat::B8G8R8A8_UNORM));
+
+static void checkGuestFrameNotifications(FrameBuffer* fb, int width, int height,
+                                        GfxstreamFormat format) {
+    struct OriginalEventLayout {
+        FrameBufferChange change;
+        uint64_t frameNumber;
+    };
+    static_assert(sizeof(FrameBufferChangeEvent) == sizeof(OriginalEventLayout));
+    static_assert(offsetof(FrameBufferChangeEvent, frameNumber) ==
+                  offsetof(OriginalEventLayout, frameNumber));
+    const auto handle = fb->createColorBuffer(width, height, format);
+    ASSERT_NE(handle, 0u);
+    ASSERT_EQ(fb->openColorBuffer(handle), 0);
+    std::vector<FrameBufferChangeEvent> events;
+    base::RaiiEventListener<FrameBuffer, FrameBufferChangeEvent> listener(
+        fb, [&](FrameBufferChangeEvent event) { events.push_back(event); });
+
+    ASSERT_TRUE(fb->post(handle));
+    ASSERT_EQ(events.size(), 1u);
+    EXPECT_EQ(events.back().change, FrameBufferChange::FrameReady);
+    const auto firstFrameNumber = events.back().frameNumber;
+
+    for (int repaint = 0; repaint < 120; ++repaint) {
+        ASSERT_TRUE(fb->repost());
+        ASSERT_EQ(events.size(), size_t(repaint + 2));
+        EXPECT_EQ(events.back().change, FrameBufferChange::FrameRepaint);
+        EXPECT_EQ(events.back().frameNumber, firstFrameNumber + repaint + 1);
+    }
+
+    const auto completed = std::make_shared<std::promise<void>>();
+    auto completion = completed->get_future();
+    fb->postWithCallback(handle, [completed](std::shared_future<void> ready) {
+        ready.wait();
+        completed->set_value();
+    });
+    ASSERT_EQ(completion.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+    ASSERT_EQ(events.size(), 122u);
+    EXPECT_EQ(events.back().change, FrameBufferChange::FrameReady);
+
+#if GFXSTREAM_ENABLE_HOST_GLES
+    // Changing the background size forces a repaint without a timing dependency.
+    const uint8_t background[] = {0, 0, 0, 255};
+    fb->setScreenBackground(1, 1, background);
+    ASSERT_EQ(events.size(), 123u);
+    EXPECT_EQ(events.back().change, FrameBufferChange::FrameRepaint);
+    EXPECT_EQ(events.back().frameNumber, firstFrameNumber + 122);
+    fb->setScreenBackground(0, 0, nullptr);
+    ASSERT_EQ(events.size(), 124u);
+    EXPECT_EQ(events.back().change, FrameBufferChange::FrameRepaint);
+    EXPECT_EQ(events.back().frameNumber, firstFrameNumber + 123);
+#endif
+
+    const auto validEvents = events.size();
+    EXPECT_FALSE(fb->post(0));
+    EXPECT_EQ(events.size(), validEvents);
+    fb->closeColorBuffer(handle);
+}
+
+TEST_F(FrameBufferTest, DistinguishesGuestFramesFromRepaints) {
+    checkGuestFrameNotifications(mFb, mWidth, mHeight, GfxstreamFormat::R8G8B8A8_UNORM);
+}
+
+TEST_P(VulkanFrameRecordingTest, DistinguishesGuestFramesFromRepaints) {
+    checkGuestFrameNotifications(mFb, kWidth, kHeight, GetParam());
+}
 
 // Tests the creation of a single color buffer for the framebuffer.
 TEST_F(FrameBufferTest, CreateColorBuffer) {

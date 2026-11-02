@@ -22,6 +22,10 @@
 
 namespace gfxstream {
 
+RENDER_API_EXPORT uint32_t getRendererInterfaceVersion() {
+    return kRendererInterfaceVersion;
+}
+
 RENDER_API_EXPORT RenderLibPtr initLibrary() {
     return RenderLibPtr(new gfxstream::host::RenderLibImpl());
 }

@@ -49,6 +49,8 @@ typedef struct {
 
 enum class FrameBufferChange {
     FrameReady = 0,
+    // The host redrew the last guest frame without receiving a new one.
+    FrameRepaint = 1,
 };
 
 struct FrameBufferChangeEvent {

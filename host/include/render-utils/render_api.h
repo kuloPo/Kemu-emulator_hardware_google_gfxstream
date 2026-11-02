@@ -16,6 +16,7 @@
 #pragma once
 
 #include "render-utils/render_api_functions.h"
+#include "render-utils/render_api_version.h"
 
 // All interfaces which can fail return an int, with zero indicating failure
 // and anything else indicating success.
@@ -41,6 +42,7 @@ namespace gfxstream {
 LIST_RENDER_API_FUNCTIONS(RENDER_API_DECLARE)
 
 RENDER_API_EXPORT RenderLibPtr initLibrary();
+RENDER_API_EXPORT uint32_t getRendererInterfaceVersion();
 
 }  // namespace gfxstream
 

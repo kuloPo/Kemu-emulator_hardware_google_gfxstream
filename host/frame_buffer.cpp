@@ -828,9 +828,10 @@ class FrameBuffer::Impl : public gfxstream::base::EventNotificationSupport<Frame
     AsyncResult postImpl(HandleType p_colorbuffer, Post::CompletionCallback callback,
                          bool needLockAndBind = true, bool repaint = false);
     bool postImplSync(HandleType p_colorbuffer, bool needLockAndBind = true, bool repaint = false);
-    void setGuestPostedAFrame() {
+    void notifyFrameReady(bool repaint = false) {
         m_guestPostedAFrameTime = std::chrono::steady_clock::now();
-        m_framebuffer->fireEvent({FrameBufferChange::FrameReady, mFrameNumber++});
+        m_framebuffer->fireEvent({repaint ? FrameBufferChange::FrameRepaint
+                                        : FrameBufferChange::FrameReady, mFrameNumber++});
     }
     bool createColorBufferWithResourceHandleLocked(int p_width, int p_height,
                                                    GfxstreamFormat format, HandleType handle);
@@ -2596,7 +2597,7 @@ bool FrameBuffer::Impl::updateColorBufferDeprecated(HandleType colorbuffer, int 
 
 bool FrameBuffer::Impl::post(HandleType p_colorbuffer, bool needLockAndBind) {
     auto res = postImplSync(p_colorbuffer, needLockAndBind);
-    if (res) setGuestPostedAFrame();
+    if (res) notifyFrameReady();
     return res;
 }
 
@@ -2604,7 +2605,7 @@ void FrameBuffer::Impl::postWithCallback(HandleType p_colorbuffer,
                                          Post::CompletionCallback callback, bool needLockAndBind) {
     AsyncResult res = postImpl(p_colorbuffer, callback, needLockAndBind);
     if (res.Succeeded()) {
-        setGuestPostedAFrame();
+        notifyFrameReady();
     }
 
     if (!res.CallbackScheduledOrFired()) {
@@ -2877,13 +2878,13 @@ bool FrameBuffer::Impl::repost(bool needLockAndBind) {
                 }
             }
         }
-        setGuestPostedAFrame();
+        notifyFrameReady(true);
         return true;
     }
     if (m_lastPostedColorBuffer && sInitialized.load(std::memory_order_relaxed)) {
         GFXSTREAM_DEBUG("Has last posted colorbuffer and is initialized; post.");
         auto res = postImplSync(m_lastPostedColorBuffer, needLockAndBind, true);
-        if (res) setGuestPostedAFrame();
+        if (res) notifyFrameReady(true);
         return res;
     } else {
         GFXSTREAM_DEBUG("No repost: no last posted color buffer");
@@ -4118,9 +4119,9 @@ void FrameBuffer::Impl::setScreenBackground(int width, int height, const uint8_t
         }
         if (shouldRepost) {
             // This is same as calling repost(), but without redundant checks and logging
-            postImplSync(m_lastPostedColorBuffer, true, true);
-            m_guestPostedAFrameTime = nowTime;
-            m_framebuffer->fireEvent({FrameBufferChange::FrameReady, mFrameNumber++});
+            if (postImplSync(m_lastPostedColorBuffer, true, true)) {
+                notifyFrameReady(true);
+            }
         }
     }
 }
