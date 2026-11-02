@@ -2874,18 +2874,17 @@ Renderer::FlushReadPixelPipeline FrameBuffer::Impl::getFlushReadPixelPipeline() 
 bool FrameBuffer::Impl::repost(bool needLockAndBind) {
     GFXSTREAM_DEBUG("Reposting framebuffer.");
     if (m_displayVk) {
-        if (!m_emulationGl) {
+        {
             std::optional<AutoLock> lock;
             if (needLockAndBind) {
                 lock.emplace(m_lock);
             }
-            if (!m_onPost.empty() && m_lastPostedColorBuffer &&
-                sInitialized.load(std::memory_order_relaxed)) {
-                auto cb = std::static_pointer_cast<ColorBuffer>(
-                    findColorBuffer(m_lastPostedColorBuffer));
-                if (cb) {
-                    doPostCallbacks(cb, true);
-                }
+            const auto lastColorBuffer = m_lastPostedColorBuffer.load(std::memory_order_relaxed);
+            if (!lastColorBuffer || !sInitialized.load(std::memory_order_relaxed)) return false;
+            auto cb = std::static_pointer_cast<ColorBuffer>(findColorBuffer(lastColorBuffer));
+            if (!cb) return false;
+            if (!m_emulationGl && !m_onPost.empty()) {
+                doPostCallbacks(cb, true);
             }
         }
         notifyFrameReady(true);

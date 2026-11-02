@@ -335,6 +335,25 @@ TEST_P(VulkanFrameRecordingTest, RepaintsDoNotMarkGuestActivity) {
     checkGuestActivity(mFb, kWidth, kHeight, GetParam());
 }
 
+static void checkRepostWithoutGuestFrame(FrameBuffer* fb) {
+    size_t notifications = 0;
+    base::RaiiEventListener<FrameBuffer, FrameBufferChangeEvent> listener(
+        fb, [&](FrameBufferChangeEvent) { ++notifications; });
+    EXPECT_FALSE(fb->repost());
+    EXPECT_FALSE(fb->post(0));
+    EXPECT_FALSE(fb->repost());
+    EXPECT_EQ(notifications, 0u);
+    EXPECT_FALSE(fb->hasGuestPostedAFrame());
+}
+
+TEST_F(FrameBufferTest, RepostRequiresGuestFrame) {
+    checkRepostWithoutGuestFrame(mFb);
+}
+
+TEST_P(VulkanFrameRecordingTest, RepostRequiresGuestFrame) {
+    checkRepostWithoutGuestFrame(mFb);
+}
+
 TEST_P(VulkanFrameRecordingTest, ConcurrentFrameNotificationsRemainOrdered) {
     const auto handle = mFb->createColorBuffer(kWidth, kHeight, GetParam());
     ASSERT_NE(handle, 0u);
