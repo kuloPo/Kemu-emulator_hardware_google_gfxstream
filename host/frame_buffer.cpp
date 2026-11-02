@@ -24,6 +24,7 @@
 #include <time.h>
 
 #include <iomanip>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -425,8 +426,8 @@ class FrameBuffer::Impl : public gfxstream::base::EventNotificationSupport<Frame
 
     void postWithCallback(HandleType p_colorbuffer, Post::CompletionCallback callback,
                           bool needLockAndBind = true);
-    bool hasGuestPostedAFrame() { return m_guestPostedAFrameTime.has_value(); }
-    void resetGuestPostedAFrame() { m_guestPostedAFrameTime = std::nullopt; }
+    bool hasGuestPostedAFrame() { return m_guestPostedAFrame.load(std::memory_order_relaxed); }
+    void resetGuestPostedAFrame() { m_guestPostedAFrame.store(false, std::memory_order_relaxed); }
 
     void doPostCallbacks(const ColorBufferPtr& colorBuffer, bool repaint);
     void doPostCallback(void* pixels, uint32_t displayId);
@@ -829,7 +830,13 @@ class FrameBuffer::Impl : public gfxstream::base::EventNotificationSupport<Frame
                          bool needLockAndBind = true, bool repaint = false);
     bool postImplSync(HandleType p_colorbuffer, bool needLockAndBind = true, bool repaint = false);
     void notifyFrameReady(bool repaint = false) {
-        m_guestPostedAFrameTime = std::chrono::steady_clock::now();
+        // Keep numbering and delivery in the same order across guest and UI threads.
+        std::lock_guard<std::mutex> eventLock(m_frameEventMutex);
+        if (!repaint) m_guestPostedAFrame.store(true, std::memory_order_relaxed);
+        {
+            std::lock_guard<std::mutex> updateLock(m_displayUpdateMutex);
+            m_lastDisplayUpdateTime = std::chrono::steady_clock::now();
+        }
         m_framebuffer->fireEvent({repaint ? FrameBufferChange::FrameRepaint
                                         : FrameBufferChange::FrameReady, mFrameNumber++});
     }
@@ -866,6 +873,7 @@ class FrameBuffer::Impl : public gfxstream::base::EventNotificationSupport<Frame
 
     gfxstream::base::Lock m_lock;
     gfxstream::base::Lock m_colorBufferMapLock ACQUIRED_AFTER(m_lock);
+    std::mutex m_frameEventMutex;
     uint64_t mFrameNumber = 0;
     FBNativeWindowType m_nativeWindow = 0;
 
@@ -890,7 +898,7 @@ class FrameBuffer::Impl : public gfxstream::base::EventNotificationSupport<Frame
     ColorBufferDelayedClose m_colorBufferDelayedCloseList;
 
     EGLNativeWindowType m_subWin = {};
-    HandleType m_lastPostedColorBuffer = 0;
+    std::atomic<HandleType> m_lastPostedColorBuffer{0};
     float m_zRot = 0;
     float m_px = 0;
     float m_py = 0;
@@ -912,7 +920,9 @@ class FrameBuffer::Impl : public gfxstream::base::EventNotificationSupport<Frame
         uint32_t height;
     };
     gfxstream::base::WorkerProcessingResult sendReadbackWorkerCmd(const Readback& readback);
-    std::optional<std::chrono::steady_clock::time_point> m_guestPostedAFrameTime;
+    std::atomic_bool m_guestPostedAFrame{false};
+    std::mutex m_displayUpdateMutex;
+    std::optional<std::chrono::steady_clock::time_point> m_lastDisplayUpdateTime;
 
     struct onPost {
         Renderer::OnPostCallback cb;
@@ -4109,17 +4119,23 @@ void FrameBuffer::Impl::setScreenBackground(int width, int height, const uint8_t
 
     //  Try to update the display at least 30 times a second, in case the guest is not
     //  updating the display
-    if (m_guestPostedAFrameTime && m_lastPostedColorBuffer) {
+    std::optional<std::chrono::steady_clock::time_point> lastDisplayUpdateTime;
+    {
+        std::lock_guard<std::mutex> lock(m_displayUpdateMutex);
+        lastDisplayUpdateTime = m_lastDisplayUpdateTime;
+    }
+    const auto lastColorBuffer = m_lastPostedColorBuffer.load(std::memory_order_relaxed);
+    if (lastDisplayUpdateTime && lastColorBuffer) {
         const std::chrono::milliseconds maxUpdateLatency(1000 / 30);
         const auto nowTime = std::chrono::steady_clock::now();
-        bool shouldRepost = (nowTime - m_guestPostedAFrameTime.value()) > maxUpdateLatency;
+        bool shouldRepost = (nowTime - *lastDisplayUpdateTime) > maxUpdateLatency;
         if (prevImageSize != mScreenBackgroundImage.m_rgbaData.size()) {
             // Always repost if the image size has changed, e.g. disabling background image
             shouldRepost = true;
         }
         if (shouldRepost) {
             // This is same as calling repost(), but without redundant checks and logging
-            if (postImplSync(m_lastPostedColorBuffer, true, true)) {
+            if (postImplSync(lastColorBuffer, true, true)) {
                 notifyFrameReady(true);
             }
         }

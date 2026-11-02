@@ -304,6 +304,83 @@ TEST_P(VulkanFrameRecordingTest, DistinguishesGuestFramesFromRepaints) {
     checkGuestFrameNotifications(mFb, kWidth, kHeight, GetParam());
 }
 
+static void checkGuestActivity(FrameBuffer* fb, int width, int height, GfxstreamFormat format) {
+    const auto handle = fb->createColorBuffer(width, height, format);
+    ASSERT_NE(handle, 0u);
+    ASSERT_EQ(fb->openColorBuffer(handle), 0);
+    EXPECT_FALSE(fb->hasGuestPostedAFrame());
+    ASSERT_TRUE(fb->post(handle));
+    EXPECT_TRUE(fb->hasGuestPostedAFrame());
+    fb->resetGuestPostedAFrame();
+    EXPECT_FALSE(fb->hasGuestPostedAFrame());
+    ASSERT_TRUE(fb->repost());
+    EXPECT_FALSE(fb->hasGuestPostedAFrame());
+#if GFXSTREAM_ENABLE_HOST_GLES
+    const uint8_t background[] = {0, 0, 0, 255};
+    fb->setScreenBackground(1, 1, background);
+    EXPECT_FALSE(fb->hasGuestPostedAFrame());
+    fb->setScreenBackground(0, 0, nullptr);
+    EXPECT_FALSE(fb->hasGuestPostedAFrame());
+#endif
+    ASSERT_TRUE(fb->post(handle));
+    EXPECT_TRUE(fb->hasGuestPostedAFrame());
+    fb->closeColorBuffer(handle);
+}
+
+TEST_F(FrameBufferTest, RepaintsDoNotMarkGuestActivity) {
+    checkGuestActivity(mFb, mWidth, mHeight, GfxstreamFormat::R8G8B8A8_UNORM);
+}
+
+TEST_P(VulkanFrameRecordingTest, RepaintsDoNotMarkGuestActivity) {
+    checkGuestActivity(mFb, kWidth, kHeight, GetParam());
+}
+
+TEST_P(VulkanFrameRecordingTest, ConcurrentFrameNotificationsRemainOrdered) {
+    const auto handle = mFb->createColorBuffer(kWidth, kHeight, GetParam());
+    ASSERT_NE(handle, 0u);
+    ASSERT_EQ(mFb->openColorBuffer(handle), 0);
+    ASSERT_TRUE(mFb->post(handle));
+    std::vector<FrameBufferChangeEvent> events;
+    base::RaiiEventListener<FrameBuffer, FrameBufferChangeEvent> listener(
+        mFb, [&](FrameBufferChangeEvent event) {
+            events.push_back(event);
+            // Activity queries are allowed from a listener while events are dispatched.
+            mFb->hasGuestPostedAFrame();
+            std::this_thread::yield();
+        });
+    std::promise<void> start;
+    const auto ready = start.get_future().share();
+    std::atomic_bool succeeded{true};
+    constexpr int kFrames = 1000;
+    std::vector<std::thread> workers;
+    for (int producer = 0; producer < 3; ++producer) {
+        workers.emplace_back([&, producer] {
+            ready.wait();
+            for (int i = 0; i < kFrames; ++i) {
+                if (!(producer == 0 ? mFb->repost() : mFb->post(handle))) succeeded = false;
+            }
+        });
+    }
+    workers.emplace_back([&] {
+        ready.wait();
+        for (int i = 0; i < kFrames; ++i) {
+            mFb->resetGuestPostedAFrame();
+            mFb->hasGuestPostedAFrame();
+        }
+    });
+    start.set_value();
+    for (auto& worker : workers) worker.join();
+    ASSERT_TRUE(succeeded);
+    ASSERT_EQ(events.size(), size_t(3 * kFrames));
+    int guestFrames = 0;
+    for (size_t i = 0; i < events.size(); ++i) {
+        EXPECT_EQ(events[i].frameNumber, events.front().frameNumber + i);
+        if (events[i].change == FrameBufferChange::FrameReady) ++guestFrames;
+    }
+    EXPECT_EQ(guestFrames, 2 * kFrames);
+    mFb->closeColorBuffer(handle);
+}
+
 // Tests the creation of a single color buffer for the framebuffer.
 TEST_F(FrameBufferTest, CreateColorBuffer) {
     HandleType handle =
