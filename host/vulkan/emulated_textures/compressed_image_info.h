@@ -115,6 +115,9 @@ class CompressedImageInfo {
 
     bool isEtc2() const;
     bool isAstc() const;
+    bool canCopyDecodedImageTo(const CompressedImageInfo& dst) const {
+        return mCompressedFormat == dst.mCompressedFormat;
+    }
     VkDevice device() const { return mDevice; }
     VkImage compressedMipmap(uint32_t level) { return mCompressedMipmaps[level]; }
     VkImage outputImage() { return mOutputImage; }

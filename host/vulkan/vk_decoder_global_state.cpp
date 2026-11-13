@@ -5656,6 +5656,12 @@ class VkDecoderGlobalState::Impl {
             vk->vkCmdCopyImage(commandBuffer, srcImageMip, srcImageLayout, dstImageMip,
                                dstImageLayout, 1, &region);
         }
+        if (srcImg->compressInfo && dstImg->compressInfo &&
+            srcImg->compressInfo->canCopyDecodedImageTo(*dstImg->compressInfo)) {
+            // Preserve decoded texels when copying an already decoded texture into an atlas.
+            vk->vkCmdCopyImage(commandBuffer, srcImage, srcImageLayout, dstImage, dstImageLayout,
+                               regionCount, pRegions);
+        }
     }
 
     void on_vkCmdCopyImageToBuffer(gfxstream::base::BumpPool* pool, VkSnapshotApiCallHandle,
@@ -5725,6 +5731,10 @@ class VkDecoderGlobalState::Impl {
             inf2.pRegions = &region;
 
             vk->vkCmdCopyImage2(commandBuffer, &inf2);
+        }
+        if (srcImg->compressInfo && dstImg->compressInfo &&
+            srcImg->compressInfo->canCopyDecodedImageTo(*dstImg->compressInfo)) {
+            vk->vkCmdCopyImage2(commandBuffer, pCopyImageInfo);
         }
     }
 
@@ -5797,6 +5807,10 @@ class VkDecoderGlobalState::Impl {
             inf2.pRegions = &region;
 
             vk->vkCmdCopyImage2KHR(commandBuffer, &inf2);
+        }
+        if (srcImg->compressInfo && dstImg->compressInfo &&
+            srcImg->compressInfo->canCopyDecodedImageTo(*dstImg->compressInfo)) {
+            vk->vkCmdCopyImage2KHR(commandBuffer, pCopyImageInfo);
         }
     }
 

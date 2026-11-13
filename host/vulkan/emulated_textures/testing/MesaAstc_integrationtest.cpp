@@ -304,9 +304,12 @@ protected:
         vk.vkFreeMemory(device, imageMemory, nullptr);
     }
 
-    void checkArrayVolumeCopy(VkFormat format, bool arraySource, uint32_t copyVersion) {
-        SCOPED_TRACE(::testing::Message() << "format=" << format << " arraySource=" << arraySource
-                                          << " copyVersion=" << copyVersion);
+    void checkImageCopy(VkFormat format, VkFormat dstFormat, VkImageType srcType,
+                        VkImageType dstType, uint32_t copyVersion, bool checkDecoded = false) {
+        SCOPED_TRACE(::testing::Message()
+                     << "format=" << format << " dstFormat=" << dstFormat << " srcType=" << srcType
+                     << " dstType=" << dstType << " copyVersion=" << copyVersion
+                     << " checkDecoded=" << checkDecoded);
         auto& vk = helper->vk();
         constexpr uint32_t width = 19, height = 13, slices = 5, mip = 1;
         constexpr uint32_t sourceSlice = 1, destinationSlice = 2, copiedSlices = 2;
@@ -320,24 +323,71 @@ protected:
                 input[slice * sliceBytes + byte] = uint8_t(slice * 61 + byte * 17);
             }
         }
-        std::vector<uint8_t> expected(imageBytes, 0x5c);
+        const bool hdr = isAstcHdr(dstFormat);
+        const size_t pixelBytes = hdr ? 8 : 4;
+        const size_t decodedSliceBytes = width * height * pixelBytes;
+        const size_t decodedBytes = checkDecoded ? slices * decodedSliceBytes : 0;
+        if (checkDecoded) {
+            for (uint32_t image = 0; image < 2; ++image) {
+                const bool imageHdr = isAstcHdr(image == 0 ? format : dstFormat);
+                for (uint32_t slice = 0; slice < slices; ++slice) {
+                    std::array<uint8_t, 16> data;
+                    data.fill(0xff);
+                    data[0] = 0xfc;
+                    data[1] = imageHdr ? 0xff : 0xfd;
+                    const auto values =
+                        image == 0 ? color(imageHdr, slice, mip) : std::array<uint16_t, 4>{};
+                    std::memcpy(data.data() + 8, values.data(), 8);
+                    for (size_t offset = 0; offset < sliceBytes; offset += data.size()) {
+                        std::memcpy(input.data() + image * imageBytes + slice * sliceBytes + offset,
+                                    data.data(), data.size());
+                    }
+                }
+            }
+        }
+        std::vector<uint8_t> expected(imageBytes + decodedBytes, 0);
+        std::memcpy(expected.data(), input.data() + imageBytes, imageBytes);
         std::memcpy(expected.data() + destinationSlice * sliceBytes,
                     input.data() + sourceSlice * sliceBytes, copiedSlices * sliceBytes);
+        if (checkDecoded) {
+            std::memcpy(expected.data(), input.data() + (slices - 1) * sliceBytes, sliceBytes);
+            if (format == dstFormat) {
+                for (uint32_t slice = 0; slice < slices; ++slice) {
+                    if (slice != 0 &&
+                        (slice < destinationSlice || slice >= destinationSlice + copiedSlices))
+                        continue;
+                    const uint32_t source =
+                        slice == 0 ? slices - 1 : slice - destinationSlice + sourceSlice;
+                    const auto values = color(hdr, source, mip);
+                    for (uint32_t pixel = 0; pixel < width * height; ++pixel) {
+                        auto* output = expected.data() + imageBytes + slice * decodedSliceBytes +
+                                       pixel * pixelBytes;
+                        for (uint32_t channel = 0; channel < 4; ++channel) {
+                            if (hdr)
+                                std::memcpy(output + channel * 2, &values[channel], 2);
+                            else
+                                output[channel] = values[channel] >> 8;
+                        }
+                    }
+                }
+            }
+        }
 
         VkImage images[2] = {};
         VkDeviceMemory imageMemory[2] = {};
-        const bool volume[] = {!arraySource, arraySource};
+        const bool volume[] = {srcType == VK_IMAGE_TYPE_3D, dstType == VK_IMAGE_TYPE_3D};
         for (uint32_t i = 0; i < 2; ++i) {
             const VkImageCreateInfo imageInfo = {
                 .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
                 .imageType = volume[i] ? VK_IMAGE_TYPE_3D : VK_IMAGE_TYPE_2D,
-                .format = format,
+                .format = i == 0 ? format : dstFormat,
                 .extent = {width << mip, height << mip, volume[i] ? slices << mip : 1},
                 .mipLevels = mip + 1,
                 .arrayLayers = volume[i] ? 1 : slices,
                 .samples = VK_SAMPLE_COUNT_1_BIT,
                 .tiling = VK_IMAGE_TILING_OPTIMAL,
-                .usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                .usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                         (checkDecoded ? VK_IMAGE_USAGE_SAMPLED_BIT : 0u),
                 .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
                 .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
             };
@@ -361,7 +411,7 @@ protected:
             VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, upload,
             uploadMemory);
         helper->createBuffer(
-            imageBytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+            expected.size(), VK_BUFFER_USAGE_TRANSFER_DST_BIT,
             VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, readback,
             readbackMemory);
         void* mapped;
@@ -382,7 +432,13 @@ protected:
                     mip, 0, volume[i] ? 1 : slices);
             vk.vkCmdCopyBufferToImage(cmd, upload, images[i], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                                       1, &transfers[i]);
-            barrier(cmd, images[i], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            if (checkDecoded) {
+                barrier(cmd, images[i], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, mip, 0, volume[i] ? 1 : slices);
+            }
+            barrier(cmd, images[i],
+                    checkDecoded ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+                                 : VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                     i == 0 ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL
                            : VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                     mip, 0, volume[i] ? 1 : slices);
@@ -395,29 +451,36 @@ protected:
             {VK_IMAGE_ASPECT_COLOR_BIT, mip, volume[1] ? 0u : destinationSlice,
              volume[1] ? 1u : copiedSlices},
             {0, 0, volume[1] ? int32_t(destinationSlice) : 0},
-            {width, height, copiedSlices},
+            {width, height, volume[0] || volume[1] ? copiedSlices : 1u},
         };
+        std::vector<VkImageCopy> regions = {region};
+        if (checkDecoded) {
+            regions.push_back({{VK_IMAGE_ASPECT_COLOR_BIT, mip, volume[0] ? 0u : slices - 1, 1},
+                               {0, 0, volume[0] ? int32_t(slices - 1) : 0},
+                               {VK_IMAGE_ASPECT_COLOR_BIT, mip, 0, 1},
+                               {0, 0, 0},
+                               {width, height, 1}});
+        }
         gfxstream::base::BumpPool pool;
         auto* state = VkDecoderGlobalState::get();
         if (copyVersion == 0) {
             vk.vkCmdCopyImage(cmd, images[0], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, images[1],
-                              VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+                              VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                              static_cast<uint32_t>(regions.size()), regions.data());
         } else {
-            const VkImageCopy2 region2 = {VK_STRUCTURE_TYPE_IMAGE_COPY_2,
-                                          nullptr,
-                                          region.srcSubresource,
-                                          region.srcOffset,
-                                          region.dstSubresource,
-                                          region.dstOffset,
-                                          region.extent};
+            std::vector<VkImageCopy2> regions2;
+            for (const auto& r : regions) {
+                regions2.push_back({VK_STRUCTURE_TYPE_IMAGE_COPY_2, nullptr, r.srcSubresource,
+                                    r.srcOffset, r.dstSubresource, r.dstOffset, r.extent});
+            }
             const VkCopyImageInfo2 copy = {VK_STRUCTURE_TYPE_COPY_IMAGE_INFO_2,
                                            nullptr,
                                            unbox_VkImage(images[0]),
                                            VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                                            unbox_VkImage(images[1]),
                                            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                                           1,
-                                           &region2};
+                                           static_cast<uint32_t>(regions2.size()),
+                                           regions2.data()};
             if (copyVersion == 1) {
                 state->on_vkCmdCopyImage2(&pool, kInvalidSnapshotApiCallHandle, cmd, &copy);
             } else {
@@ -453,13 +516,21 @@ protected:
                                                      &copy);
             }
         }
+        if (checkDecoded) {
+            // Read decoded pixels directly, without triggering another decompression.
+            auto decodedRead = transfers[1];
+            decodedRead.bufferOffset = imageBytes;
+            host->vkCmdCopyImageToBuffer(unbox_VkCommandBuffer(cmd), unbox_VkImage(images[1]),
+                                         VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                         unbox_VkBuffer(readback), 1, &decodedRead);
+        }
         const VkMemoryBarrier hostRead = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
                                           VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT};
         vk.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0,
                                 1, &hostRead, 0, nullptr, 0, nullptr);
         helper->submitCommandBuffer(cmd);
         ASSERT_EQ(vk.vkMapMemory(device, readbackMemory, 0, VK_WHOLE_SIZE, 0, &mapped), VK_SUCCESS);
-        EXPECT_EQ(std::memcmp(mapped, expected.data(), imageBytes), 0);
+        EXPECT_EQ(std::memcmp(mapped, expected.data(), expected.size()), 0);
         vk.vkUnmapMemory(device, readbackMemory);
         vk.vkDestroyBuffer(device, upload, nullptr);
         vk.vkDestroyBuffer(device, readback, nullptr);
@@ -485,7 +556,7 @@ TEST_F(MesaAstcTest, ArrayToVolumeCopyReadback) {
     for (uint32_t copyVersion = 0; copyVersion < 3; ++copyVersion) {
         for (VkFormat format : {VK_FORMAT_ASTC_6x6_UNORM_BLOCK, VK_FORMAT_ASTC_6x6_SRGB_BLOCK,
                                 VK_FORMAT_ASTC_6x6_SFLOAT_BLOCK}) {
-            checkArrayVolumeCopy(format, true, copyVersion);
+            checkImageCopy(format, format, VK_IMAGE_TYPE_2D, VK_IMAGE_TYPE_3D, copyVersion);
         }
     }
 }
@@ -494,8 +565,28 @@ TEST_F(MesaAstcTest, VolumeToArrayCopyReadback) {
     for (uint32_t copyVersion = 0; copyVersion < 3; ++copyVersion) {
         for (VkFormat format : {VK_FORMAT_ASTC_6x6_UNORM_BLOCK, VK_FORMAT_ASTC_6x6_SRGB_BLOCK,
                                 VK_FORMAT_ASTC_6x6_SFLOAT_BLOCK}) {
-            checkArrayVolumeCopy(format, false, copyVersion);
+            checkImageCopy(format, format, VK_IMAGE_TYPE_3D, VK_IMAGE_TYPE_2D, copyVersion);
         }
+    }
+}
+
+TEST_F(MesaAstcTest, DecodedImageCopyReadback) {
+    for (uint32_t copyVersion = 0; copyVersion < 3; ++copyVersion) {
+        for (VkFormat format : {VK_FORMAT_ASTC_6x6_UNORM_BLOCK, VK_FORMAT_ASTC_6x6_SRGB_BLOCK,
+                                VK_FORMAT_ASTC_6x6_SFLOAT_BLOCK}) {
+            checkImageCopy(format, format, VK_IMAGE_TYPE_2D, VK_IMAGE_TYPE_2D, copyVersion, true);
+            checkImageCopy(format, format, VK_IMAGE_TYPE_2D, VK_IMAGE_TYPE_3D, copyVersion, true);
+            checkImageCopy(format, format, VK_IMAGE_TYPE_3D, VK_IMAGE_TYPE_2D, copyVersion, true);
+        }
+    }
+}
+
+TEST_F(MesaAstcTest, DifferentFormatsCopyCompressedData) {
+    for (uint32_t copyVersion = 0; copyVersion < 3; ++copyVersion) {
+        checkImageCopy(VK_FORMAT_ASTC_6x6_UNORM_BLOCK, VK_FORMAT_ASTC_6x6_SFLOAT_BLOCK,
+                       VK_IMAGE_TYPE_2D, VK_IMAGE_TYPE_2D, copyVersion, true);
+        checkImageCopy(VK_FORMAT_ASTC_6x6_SFLOAT_BLOCK, VK_FORMAT_ASTC_6x6_UNORM_BLOCK,
+                       VK_IMAGE_TYPE_2D, VK_IMAGE_TYPE_2D, copyVersion, true);
     }
 }
 
