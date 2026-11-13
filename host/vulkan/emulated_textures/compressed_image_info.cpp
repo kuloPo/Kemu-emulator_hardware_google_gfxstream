@@ -535,6 +535,8 @@ VkImageCopy CompressedImageInfo::getCompressedMipmapsImageCopy(const VkImageCopy
         region.srcOffset.x /= srcImg->mBlock.width;
         region.srcOffset.y /= srcImg->mBlock.height;
         region.extent = srcImg->compressedMipmapPortion(region.extent, mipLevel);
+        // Array-to-volume copies use depth for the number of array layers.
+        region.extent.depth = origRegion.extent.depth;
     }
     if (needEmulatedDst) {
         region.dstSubresource.mipLevel = 0;
@@ -556,6 +558,8 @@ VkImageCopy2 CompressedImageInfo::getCompressedMipmapsImageCopy(const VkImageCop
         region.srcOffset.x /= srcImg->mBlock.width;
         region.srcOffset.y /= srcImg->mBlock.height;
         region.extent = srcImg->compressedMipmapPortion(region.extent, mipLevel);
+        // Array-to-volume copies use depth for the number of array layers.
+        region.extent.depth = origRegion.extent.depth;
     }
     if (needEmulatedDst) {
         region.dstSubresource.mipLevel = 0;
