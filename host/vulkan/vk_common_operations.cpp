@@ -3885,8 +3885,9 @@ bool VkEmulation::readColorBufferPixelsScaledGpu(uint32_t colorBufferHandle, int
                                             outPixels, outPixelsSize);
     }
 
-    // Check whether we need to resize or perform color transform
-    bool submitToGpu = (readbackWidth != pixelsWidth || readbackHeight != pixelsHeight) ||
+    // Check whether we need to rotate, resize or perform color transform
+    bool submitToGpu = pixelsRotation != GFXSTREAM_ROTATION_0 ||
+                       (readbackWidth != pixelsWidth || readbackHeight != pixelsHeight) ||
                        colorTransform.has_value();
     if (!submitToGpu) {
         // We perform simple format conversion.
