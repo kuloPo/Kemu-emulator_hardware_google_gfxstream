@@ -84,7 +84,23 @@ std::shared_future<void> PostWorkerVk::postImpl(
     const auto& multiDisplay = get_gfxstream_multi_display_operations();
     const bool pixel_fold = multiDisplay.is_pixel_fold();
 
-    if (pixel_fold) {
+    gfxstream_display_view view{};
+    IColorBufferRef selected;
+    if (multiDisplay.get_presentation_view && multiDisplay.get_presentation_view(&view)) {
+        if (view.slot == 0) {
+            addPostImage(cb, 0, 0, 0, 0, static_cast<float>(m_globalState->getZrot()), colorTransform);
+        } else {
+            if (!view.colorBuffer) return completedFuture;
+            selected = m_globalState->findColorBuffer(view.colorBuffer);
+            if (!selected) return completedFuture;
+            const bool fill = !view.rotation && view.contentWidth == view.width &&
+                              view.contentHeight == view.height;
+            postCmd.frameWidth = view.width;
+            postCmd.frameHeight = view.height;
+            addPostImage(selected.get(), view.x, view.y, fill ? 0 : view.contentWidth,
+                         fill ? 0 : view.contentHeight, float((4 - view.rotation) % 4 * 90), colorTransform);
+        }
+    } else if (pixel_fold) {
 #ifdef CONFIG_AEMU
         if (!get_gfxstream_should_skip_draw()) {
             const float dpr = m_globalState->getDpr();

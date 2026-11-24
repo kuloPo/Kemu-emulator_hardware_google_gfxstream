@@ -2873,7 +2873,9 @@ Renderer::FlushReadPixelPipeline FrameBuffer::Impl::getFlushReadPixelPipeline() 
 
 bool FrameBuffer::Impl::repost(bool needLockAndBind) {
     GFXSTREAM_DEBUG("Reposting framebuffer.");
-    if (m_displayVk) {
+    gfxstream_display_view view{};
+    const auto& displays = get_gfxstream_multi_display_operations();
+    if (m_displayVk && !(displays.get_presentation_view && displays.get_presentation_view(&view))) {
         {
             std::optional<AutoLock> lock;
             if (needLockAndBind) {

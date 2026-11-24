@@ -304,6 +304,18 @@ TEST_P(VulkanFrameRecordingTest, DistinguishesGuestFramesFromRepaints) {
     checkGuestFrameNotifications(mFb, kWidth, kHeight, GetParam());
 }
 
+TEST_P(VulkanFrameRecordingTest, NotifiesRepaintsWithTabPresentation) {
+    const auto previous = get_gfxstream_multi_display_operations();
+    auto ops = previous;
+    ops.get_presentation_view = [](gfxstream_display_view* view) {
+        *view = {};
+        return true;
+    };
+    set_gfxstream_multi_display_operations(ops);
+    checkGuestFrameNotifications(mFb, kWidth, kHeight, GetParam());
+    set_gfxstream_multi_display_operations(previous);
+}
+
 static void checkGuestActivity(FrameBuffer* fb, int width, int height, GfxstreamFormat format) {
     const auto handle = fb->createColorBuffer(width, height, format);
     ASSERT_NE(handle, 0u);

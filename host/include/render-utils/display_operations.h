@@ -16,6 +16,12 @@
 
 #include <cstdint>
 
+// Placement of one guest display in the host's native presentation surface.
+struct gfxstream_display_view {
+    int32_t slot, rotation, width, height, x, y, contentWidth, contentHeight;
+    uint32_t colorBuffer = 0;
+};
+
 typedef bool (*gfxstream_multi_display_is_multi_display_enabled_t)();
 typedef bool (*gfxstream_multi_display_is_multi_display_window_t)();
 
@@ -86,5 +92,6 @@ typedef struct gfxstream_multi_display_ops {
 
     gfxstream_multi_display_get_display_power_mode_t get_display_power_mode;
     gfxstream_multi_display_set_display_power_mode_t set_display_power_mode;
+    bool (*get_presentation_view)(gfxstream_display_view*);
 } gfxstream_multi_display_ops;
 
