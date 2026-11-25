@@ -73,7 +73,7 @@ class ColorBuffer::Impl : public LazySnapshotObj<ColorBuffer::Impl> {
 
     void readToBytes(int x, int y, int width, int height, GfxstreamFormat pixelsFormat,
                      void* outPixels, uint64_t outPixelsSize);
-    void readToBytesScaled(int pixelsWidth, int pixelsHeight, int pixelsRotation, Rect rect,
+    bool readToBytesScaled(int pixelsWidth, int pixelsHeight, int pixelsRotation, Rect rect,
                            GfxstreamFormat pixelsFormat, void* outPixels,
                            const std::optional<std::array<float, 16>>& colorTransform);
     void readYuvToBytes(int x, int y, int width, int height, void* outPixels,
@@ -298,23 +298,21 @@ void ColorBuffer::Impl::readToBytes(int x, int y, int width, int height,
     GFXSTREAM_FATAL("%s: No ColorBuffer impl", __func__);
 }
 
-void ColorBuffer::Impl::readToBytesScaled(
+bool ColorBuffer::Impl::readToBytesScaled(
     int pixelsWidth, int pixelsHeight, int pixelsRotation, Rect rect, GfxstreamFormat pixelsFormat,
     void* outPixels, const std::optional<std::array<float, 16>>& colorTransform) {
     touch();
 
 #if GFXSTREAM_ENABLE_HOST_GLES
     if (mColorBufferGl) {
-        mColorBufferGl->readPixelsScaled(pixelsWidth, pixelsHeight, pixelsRotation, rect,
-                                         pixelsFormat, outPixels, colorTransform);
-        return;
+        return mColorBufferGl->readPixelsScaled(pixelsWidth, pixelsHeight, pixelsRotation, rect,
+                                                pixelsFormat, outPixels, colorTransform);
     }
 #endif
 
     if (mColorBufferVk) {
-        mColorBufferVk->readPixelsScaled(pixelsWidth, pixelsHeight, pixelsRotation, rect,
-                                         pixelsFormat, outPixels, colorTransform);
-        return;
+        return mColorBufferVk->readPixelsScaled(pixelsWidth, pixelsHeight, pixelsRotation, rect,
+                                                pixelsFormat, outPixels, colorTransform);
     }
 
     GFXSTREAM_FATAL("%s: No ColorBuffer impl", __func__);
@@ -574,11 +572,11 @@ void ColorBuffer::readToBytes(int x, int y, int width, int height, GfxstreamForm
     mImpl->readToBytes(x, y, width, height, pixelsFormat, outPixels, outPixelsSize);
 }
 
-void ColorBuffer::readToBytesScaled(int pixelsWidth, int pixelsHeight, int pixelsRotation,
+bool ColorBuffer::readToBytesScaled(int pixelsWidth, int pixelsHeight, int pixelsRotation,
                                     const Rect& rect, GfxstreamFormat pixelsFormat, void* outPixels,
                                     const std::optional<std::array<float, 16>>& colorTransform) {
-    mImpl->readToBytesScaled(pixelsWidth, pixelsHeight, pixelsRotation, rect, pixelsFormat,
-                             outPixels, colorTransform);
+    return mImpl->readToBytesScaled(pixelsWidth, pixelsHeight, pixelsRotation, rect, pixelsFormat,
+                                    outPixels, colorTransform);
 }
 
 void ColorBuffer::readYuvToBytes(int x, int y, int width, int height, void* outPixels,

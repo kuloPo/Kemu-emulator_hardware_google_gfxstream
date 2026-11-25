@@ -58,7 +58,7 @@ class IColorBuffer {
 
     virtual void readToBytes(int x, int y, int width, int height, GfxstreamFormat pixelsFormat,
                              void* outPixels, uint64_t outPixelsSize) = 0;
-    virtual void readToBytesScaled(int pixelsWidth, int pixelsHeight, int pixelsRotation,
+    virtual bool readToBytesScaled(int pixelsWidth, int pixelsHeight, int pixelsRotation,
                                    const Rect& rect, GfxstreamFormat pixelsFormat, void* outPixels,
                                    const std::optional<std::array<float, 16>>& colorTransform) = 0;
     virtual void readYuvToBytes(int x, int y, int width, int height, void* outPixels,

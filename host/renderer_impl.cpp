@@ -415,6 +415,25 @@ int RendererImpl::getScreenshot(unsigned int nChannels, unsigned int* width, uns
     return -1;
 }
 
+int RendererImpl::getColorBufferFrame(uint32_t handle, int rotation, unsigned int* width,
+                                      unsigned int* height, uint8_t* pixels, size_t* size) {
+    auto* fb = FrameBuffer::getFB();
+    auto buffer = fb ? fb->findColorBuffer(handle) : nullptr;
+    if (!buffer) return -1;
+    *width = buffer->getWidth();
+    *height = buffer->getHeight();
+    if (rotation == GFXSTREAM_ROTATION_90 || rotation == GFXSTREAM_ROTATION_270) {
+        std::swap(*width, *height);
+    }
+    if (!*width || !*height || *width > SIZE_MAX / 4 / *height) return -1;
+    const size_t needed = size_t{4} * *width * *height;
+    const size_t capacity = *size;
+    *size = needed;
+    if (!pixels || capacity < needed) return GET_SCREENSHOT_RESULT_PIXELS_SIZE;
+    return buffer->readToBytesScaled(*width, *height, rotation, {}, GfxstreamFormat::R8G8B8A8_UNORM,
+                                     pixels, std::nullopt) ? 0 : -1;
+}
+
 void RendererImpl::setMultiDisplay(uint32_t id,
                                    int32_t x,
                                    int32_t y,

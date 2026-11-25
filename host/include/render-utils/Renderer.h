@@ -346,6 +346,11 @@ class Renderer {
     virtual void setShouldSkipDraw(bool skip) = 0;
     virtual bool getShouldSkipDraw() const = 0;
 
+    // Read a virtual display's RGBA frame before host scaling and decoration.
+    // Uses the same buffer-size convention as getScreenshot().
+    virtual int getColorBufferFrame(uint32_t handle, int rotation, unsigned int* width,
+                                    unsigned int* height, uint8_t* pixels, size_t* size) = 0;
+
 protected:
     ~Renderer() = default;
 };

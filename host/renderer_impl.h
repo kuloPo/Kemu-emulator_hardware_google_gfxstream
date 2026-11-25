@@ -114,6 +114,8 @@ public:
     int getScreenshot(unsigned int nChannels, unsigned int* width, unsigned int* height,
                       uint8_t* pixels, size_t* cPixels, int displayId, int desiredWidth,
                       int desiredHeight, int desiredRotation, Rect rect) final;
+    int getColorBufferFrame(uint32_t handle, int rotation, unsigned int* width,
+                            unsigned int* height, uint8_t* pixels, size_t* size) final;
 
     void preLoad() override;
     void postLoad() override;
